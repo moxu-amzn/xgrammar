@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -99,9 +100,36 @@ void EarleyParser::RecordCaptureEvent(const ParserState& state, bool marker_pres
   );
 }
 
-int32_t EarleyParser::ResolveActiveTemperatureRule(int32_t rule_id, int32_t inherited_rule_id)
-    const {
-  return grammar_->GetRule(rule_id).temperature.has_value() ? rule_id : inherited_rule_id;
+int32_t EarleyParser::ResolveAttributeScope(int32_t rule_id, int32_t inherited_scope) const {
+  const auto& rule = grammar_->GetRule(rule_id);
+  if (!has_exclude_tokens_rules_) {
+    return rule.temperature.has_value() ? rule_id : inherited_scope;
+  }
+  if (!rule.temperature.has_value() && rule.exclude_tokens.empty()) {
+    return inherited_scope;
+  }
+  // attribute_scope + 1 == (temperature rule + 1) * attribute_scope_radix_ + exclude_tokens index.
+  const int32_t temperature_rule_id =
+      rule.temperature.has_value() ? rule_id : TemperatureRuleOfScope(inherited_scope);
+  return (temperature_rule_id + 1) * attribute_scope_radix_ +
+         ResolveExcludeTokensIndex(rule_id, inherited_scope) - 1;
+}
+
+int32_t EarleyParser::ResolveExcludeTokensIndex(int32_t rule_id, int32_t inherited_scope) const {
+  if (grammar_->GetRule(rule_id).exclude_tokens.empty()) {
+    return ExcludeTokensIndexOfScope(inherited_scope);
+  }
+  return static_cast<int32_t>(
+             std::lower_bound(
+                 exclude_tokens_rule_ids_.begin(), exclude_tokens_rule_ids_.end(), rule_id
+             ) -
+             exclude_tokens_rule_ids_.begin()
+         ) +
+         1;
+}
+
+bool EarleyParser::ChangesExcludeTokensScope(int32_t rule_id) const {
+  return has_exclude_tokens_rules_ && !grammar_->GetRule(rule_id).exclude_tokens.empty();
 }
 
 void EarleyParser::PopLastStates(int32_t cnt) {
@@ -153,6 +181,13 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
     if (ref_id != state.rule_id) {
       continue;
     }
+    // A rule reached from inside and outside a rule with exclude_tokens at the same position has
+    // a derivation for each; each completes only the parents that predicted it.
+    if (has_exclude_tokens_rules_ &&
+        ResolveExcludeTokensIndex(state.rule_id, parent_state.attribute_scope) !=
+            ExcludeTokensIndexOfScope(state.attribute_scope)) {
+      continue;
+    }
     XGRAMMAR_DCHECK(
         parent_state.rule_id == -1 || grammar_->per_rule_fsms[parent_state.rule_id].has_value()
     );
@@ -174,7 +209,7 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
             0,
             0,
             0,
-            parent_state.active_temperature_rule_id,
+            parent_state.attribute_scope,
             parent_state.char_budget_deadline
         });
         continue;
@@ -197,7 +232,7 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
             0,
             0,
             0,
-            parent_state.active_temperature_rule_id,
+            parent_state.attribute_scope,
             parent_state.char_budget_deadline
         });
       }
@@ -231,7 +266,7 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
             0,
             0,
             0,
-            parent_state.active_temperature_rule_id,
+            parent_state.attribute_scope,
             parent_state.char_budget_deadline
         });
       }
@@ -245,7 +280,7 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
             0,
             new_count,
             0,
-            parent_state.active_temperature_rule_id,
+            parent_state.attribute_scope,
             parent_state.char_budget_deadline
         });
       }
@@ -295,7 +330,7 @@ std::pair</* scanable */ bool, /* completable */ bool> EarleyParser::Predict(
             0,
             0,
             0,
-            state.active_temperature_rule_id,
+            state.attribute_scope,
             state.char_budget_deadline
         });
       }
@@ -318,7 +353,7 @@ std::pair</* scanable */ bool, /* completable */ bool> EarleyParser::Predict(
             0,
             0,
             0,
-            state.active_temperature_rule_id,
+            state.attribute_scope,
             state.char_budget_deadline
         });
       }
@@ -399,11 +434,23 @@ bool EarleyParser::Advance(const uint8_t ch, bool debug_print) {
   }
   const auto& latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
   // Scan all the scanable states.
-  for (const auto& state : latest_states) {
-    if (skip_expired_states_ && IsExpiredState(state)) {
-      continue;
+  if (first_byte_token_id_ < 0) {
+    for (const auto& state : latest_states) {
+      if (skip_expired_states_ && IsExpiredState(state)) {
+        continue;
+      }
+      Scan(state, ch);
     }
-    Scan(state, ch);
+  } else {
+    // The first byte of a token is not scanned from the states that exclude the token.
+    const int32_t token_id = first_byte_token_id_;
+    first_byte_token_id_ = -1;
+    for (const auto& state : latest_states) {
+      if ((skip_expired_states_ && IsExpiredState(state)) || StateExcludesToken(state, token_id)) {
+        continue;
+      }
+      Scan(state, ch);
+    }
   }
 
   // Check if the character is accepted.
@@ -474,6 +521,17 @@ EarleyParser::EarleyParser(const Grammar& grammar, std::optional<ParserState> in
     }
   }
   for (int32_t i = 0; i < grammar_->NumRules(); ++i) {
+    if (!grammar_->GetRule(i).exclude_tokens.empty()) {
+      exclude_tokens_rule_ids_.push_back(i);
+    }
+  }
+  has_exclude_tokens_rules_ = !exclude_tokens_rule_ids_.empty();
+  attribute_scope_radix_ = static_cast<int32_t>(exclude_tokens_rule_ids_.size()) + 1;
+  XGRAMMAR_CHECK(
+      static_cast<int64_t>(grammar_->NumRules() + 1) * attribute_scope_radix_ <=
+      std::numeric_limits<int32_t>::max()
+  ) << "Too many rules with exclude_tokens";
+  for (int32_t i = 0; i < grammar_->NumRules(); ++i) {
     const auto& rule = grammar_->GetRule(i);
     const auto* suffix_stop_info = grammar_->GetSuffixStopInfo(i);
     capture_tracking_ =
@@ -539,7 +597,7 @@ ParserState EarleyParser::RootInitialState() const {
       0,
       0,
       0,
-      ResolveActiveTemperatureRule(root_rule_id, -1),
+      ResolveAttributeScope(root_rule_id, -1),
       CharDeadlineForRule(root_rule_id, -1)
   );
 }
@@ -616,11 +674,13 @@ void EarleyParser::ExpandNextRuleRefElement(
   bool right_recursion_to_root = false;
   // The right-recursion optimization elides the completion of the parent rule (and, in the
   // to-root case, corrupts the start position of the child rule), so it must be disabled when
-  // either rule produces capture-history events.
+  // either rule produces capture-history events or starts an exclude_tokens scope.
   if (state.element_id != grammar_expr.size() - 1 ||
       sub_grammar_expr->type == GrammarExprType::kRepeat ||
       (state.rule_start_pos == rule_id_to_completable_states_.size() - 1) ||
-      RuleNeedsCaptureEvent(state.rule_id) || RuleNeedsCaptureEvent(ref_rule_id)) {
+      RuleNeedsCaptureEvent(state.rule_id) || RuleNeedsCaptureEvent(ref_rule_id) ||
+      (state.rule_id >= 0 && ChangesExcludeTokensScope(state.rule_id)) ||
+      ChangesExcludeTokensScope(ref_rule_id)) {
     // It's not the right recursion, or it's the root rule.
     rule_id_to_completable_states_.PushBackInLatestRow(std::make_pair(ref_rule_id, state));
   } else {
@@ -663,7 +723,7 @@ void EarleyParser::ExpandNextRuleRefElement(
         0,
         0,
         0,
-        state.active_temperature_rule_id,
+        state.attribute_scope,
         state.char_budget_deadline
     });
   }
@@ -687,7 +747,7 @@ void EarleyParser::ExpandNextRuleRefElement(
       0,
       0,
       0,
-      ResolveActiveTemperatureRule(ref_rule_id, state.active_temperature_rule_id),
+      ResolveAttributeScope(ref_rule_id, state.attribute_scope),
       CharDeadlineForRule(ref_rule_id, state.char_budget_deadline)
   });
 }
@@ -708,7 +768,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
           0,
           0,
           0,
-          state.active_temperature_rule_id,
+          state.attribute_scope,
           state.char_budget_deadline
       });
       continue;
@@ -738,7 +798,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
             0,
             0,
             0,
-            state.active_temperature_rule_id,
+            state.attribute_scope,
             state.char_budget_deadline
         });
       }
@@ -757,9 +817,11 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
     const uint8_t target_flags = GetFsmStateFlags(state.rule_id, target);
     if (!is_repeat && !(target_flags & kFsmStateHasEdges) && (target_flags & kFsmStateEnd) &&
         state.rule_start_pos != static_cast<int32_t>(rule_id_to_completable_states_.size() - 1) &&
-        !RuleNeedsCaptureEvent(state.rule_id) && !RuleNeedsCaptureEvent(ref_rule_id)) {
+        !RuleNeedsCaptureEvent(state.rule_id) && !RuleNeedsCaptureEvent(ref_rule_id) &&
+        !ChangesExcludeTokensScope(state.rule_id) && !ChangesExcludeTokensScope(ref_rule_id)) {
       // It's a right recursion. We can optimize it. The optimization elides the completion of
-      // the parent rule, so it is disabled when either rule produces capture-history events.
+      // the parent rule, so it is disabled when either rule produces capture-history events, or
+      // starts an exclude_tokens scope that the completion of its parents has to check.
       // If it's the right recursion, we need to add the ancestors of the parent state.
       if (state.rule_start_pos == ParserState::kNoPrevInputPos) {
         // In this case, we can mark the new state as the root state to speed up.
@@ -801,7 +863,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
                  0,
                  state.repeat_count,
                  0,
-                 state.active_temperature_rule_id,
+                 state.attribute_scope,
                  state.char_budget_deadline
              }}
         );
@@ -818,7 +880,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
                  0,
                  0,
                  0,
-                 state.active_temperature_rule_id,
+                 state.attribute_scope,
                  state.char_budget_deadline
              }}
         );
@@ -836,7 +898,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
           0,
           0,
           0,
-          state.active_temperature_rule_id,
+          state.attribute_scope,
           state.char_budget_deadline
       });
     }
@@ -860,7 +922,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
         0,
         0,
         0,
-        ResolveActiveTemperatureRule(ref_rule_id, state.active_temperature_rule_id),
+        ResolveAttributeScope(ref_rule_id, state.attribute_scope),
         CharDeadlineForRule(ref_rule_id, state.char_budget_deadline)
     });
   }
@@ -1207,6 +1269,9 @@ bool EarleyParser::AdvanceAtomicToken(
   const auto& latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
   for (const auto& state : latest_states) {
     if (skip_expired_states_ && IsExpiredState(state)) {
+      continue;
+    }
+    if (enforce_exclude_tokens_ && StateExcludesToken(state, token_id)) {
       continue;
     }
     ScanAtomicToken(state, token_id);

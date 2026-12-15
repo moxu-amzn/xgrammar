@@ -297,6 +297,15 @@ std::optional<std::string> Grammar::Impl::Validate() const {
   if (!std::all_of(allow_empty_rule_ids.begin(), allow_empty_rule_ids.end(), rule_ok)) {
     return "allow_empty_rule_ids refers to a rule out of range";
   }
+  for (int64_t rule_id = 0; rule_id < num_rules; ++rule_id) {
+    const auto& exclude_tokens = rules_[rule_id].exclude_tokens;
+    for (size_t i = 0; i < exclude_tokens.size(); ++i) {
+      if (exclude_tokens[i] < 0 || (i > 0 && exclude_tokens[i] <= exclude_tokens[i - 1])) {
+        return "The exclude_tokens of rule " + std::to_string(rule_id) +
+               " are not sorted, distinct, non-negative token ids";
+      }
+    }
+  }
 
   // The FSMs are internally consistent (see CompactFSM::Impl::Validate); check the rule ids they
   // refer to. The parser reads the repeat info of a per-rule FSM edge from complete_fsm, so the

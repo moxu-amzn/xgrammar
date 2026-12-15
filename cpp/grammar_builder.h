@@ -217,6 +217,12 @@ class GrammarBuilder {
   void UpdateRuleTemperature(int32_t rule_id, std::optional<float> temperature);
 
   /*!
+   * \brief Set the tokens excluded inside a rule. They are stored sorted and distinct; an empty
+   * list means no exclusion.
+   */
+  void UpdateExcludeTokens(int32_t rule_id, std::vector<int32_t> exclude_tokens);
+
+  /*!
    * \brief Add a lookahead assertion to a rule referred by the given name. The lookahead
    * assertion should be a sequence GrammarExpr id. An id of -1 means no lookahead assertion.
    */

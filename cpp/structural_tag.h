@@ -93,19 +93,28 @@ struct JSONSchemaFormat {
   std::optional<int> max_whitespace_cnt = std::nullopt;
   // Substrings forbidden within string values and property names.
   std::vector<std::string> excludes;
+  // Tokens (ids or token strings) forbidden anywhere within the content, matched by token id.
+  std::vector<std::variant<int32_t, std::string>> exclude_tokens;
   JSONSchemaFormat(
       std::string json_schema,
       std::string style = "json",
       bool any_order = false,
       std::optional<int> max_whitespace_cnt = std::nullopt,
-      std::vector<std::string> excludes = {}
+      std::vector<std::string> excludes = {},
+      std::vector<std::variant<int32_t, std::string>> exclude_tokens = {}
   )
       : json_schema(std::move(json_schema)),
         style(std::move(style)),
         any_order(any_order),
         max_whitespace_cnt(max_whitespace_cnt),
-        excludes(std::move(excludes)) {}
+        excludes(std::move(excludes)),
+        exclude_tokens(std::move(exclude_tokens)) {}
   picojson::value ToJSON() const;
+
+ private:
+  std::vector<int32_t> resolved_exclude_token_ids_;
+  friend class StructuralTagTokenResolver;
+  friend class StructuralTagGrammarConverter;
 };
 
 struct GrammarFormat {

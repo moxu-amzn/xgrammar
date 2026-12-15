@@ -1219,11 +1219,20 @@ class GrammarCompilerSub {
 };
 
 /*!
- * \brief Check that every token id written in Token(...), ExcludeToken(...) and TokenTagDispatch
- * exists in the vocabulary. They are used as indices into per-token arrays during compilation,
- * which runs on worker threads where an error cannot be reported.
+ * \brief Check that every token id written in Token(...), ExcludeToken(...), TokenTagDispatch and
+ * the exclude_tokens rule attribute exists in the vocabulary. They are used as indices into
+ * per-token arrays during compilation, which runs on worker threads where an error cannot be
+ * reported.
  */
 static void CheckTokenIdsInVocab(const Grammar& grammar, int vocab_size) {
+  for (int32_t rule_id = 0; rule_id < grammar->NumRules(); ++rule_id) {
+    for (int32_t token_id : grammar->GetRule(rule_id).exclude_tokens) {
+      XGRAMMAR_CHECK(token_id >= 0 && token_id < vocab_size)
+          << "Token id " << token_id << " in the exclude_tokens of rule "
+          << grammar->GetRule(rule_id).name << " is out of the vocabulary range [0, " << vocab_size
+          << ")";
+    }
+  }
   const CompactFSM& fsm = grammar->complete_fsm;
   for (int state = 0; state < fsm.NumStates(); ++state) {
     for (const auto& edge : fsm.GetEdges(state)) {

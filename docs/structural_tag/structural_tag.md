@@ -155,6 +155,7 @@ Matches content that conforms to a JSON Schema.
 | `style` | `"json"` \| `"qwen_xml"` \| `"minimax_xml"` \| `"minimax_m3_xml"` \| `"deepseek_xml"` \| `"deepseek_v4_1_xml"` \| `"glm_xml"` \| `"cohere_xml"` \| `"kimi_k3_xml"` \| `"gemma"` \| `"muse_xml"` | `"json"` |
 | `any_order` | `bool` | `false` |
 | `excludes` | `string[]` | `[]` |
+| `exclude_tokens` | `(int \| string)[]` | `[]` |
 
 - **Use it when**: the structured part is naturally expressed as schema-constrained data
 
@@ -190,6 +191,30 @@ as follows:
 
 XML styles reject exclusions that start or end with whitespace, and `cohere_xml`/`minimax_m3_xml`
 reject non-empty lists.
+
+`exclude_tokens` lists tokens, by id or by token string, that may not be generated anywhere in the
+content (in practice, string values and property names are where the text of a control token can
+appear). It matches tokens, not text: a listed token is rejected wherever it would start inside the
+content, while the same text spelled with other tokens is still accepted (combine it with
+`excludes` to forbid the text too). This is what keeps the control tokens of a chat format out of
+the generated JSON when the tokenizer decodes them to ordinary text, as the channel and message
+markers of harmony-format models do. Unlike `excludes`, it applies to strings with `pattern` or
+`format` as well and keeps `minLength`/`maxLength`: the exclusion is applied to the token masks,
+so the grammar is the one the schema compiles to without it. Tokens after the content, such as
+the end token of the enclosing tag, are not affected. As a token-level rule it is not applied by
+`accept_string` or `find_jump_forward_string` (see the EBNF `exclude_tokens` attribute).
+
+```json
+{
+    "type": "json_schema",
+    "json_schema": {
+        "type": "object",
+        "properties": {"location": {"type": "string", "maxLength": 64}},
+        "required": ["location"]
+    },
+    "exclude_tokens": ["<|end|>", "<|call|>", "<|channel|>", "<|message|>", "<|start|>"]
+}
+```
 
 ```json
 {

@@ -106,6 +106,9 @@ picojson::value JSONSchemaFormat::ToJSON() const {
   if (!excludes.empty()) {
     obj["excludes"] = StringVectorToJSONArray(excludes);
   }
+  if (!exclude_tokens.empty()) {
+    obj["exclude_tokens"] = IntOrStringVectorToJSONArray(exclude_tokens);
+  }
   if (max_whitespace_cnt.has_value()) {
     obj["max_whitespace_cnt"] = picojson::value(static_cast<int64_t>(*max_whitespace_cnt));
   } else {
@@ -327,6 +330,10 @@ picojson::value TokenDispatchFormat::ToJSON() const {
 }
 
 /************** StructuralTag Parser **************/
+
+Result<std::vector<std::variant<int32_t, std::string>>, ISTError> ParseIntOrStringArray(
+    const picojson::value& val, const std::string& field_name
+);
 
 class StructuralTagParser {
  public:
@@ -612,13 +619,22 @@ Result<JSONSchemaFormat, ISTError> StructuralTagParser::ParseJSONSchemaFormat(
     std::sort(excludes.begin(), excludes.end());
     excludes.erase(std::unique(excludes.begin(), excludes.end()), excludes.end());
   }
+  std::vector<std::variant<int32_t, std::string>> exclude_tokens;
+  if (auto it = obj.find("exclude_tokens"); it != obj.end()) {
+    auto parsed = ParseIntOrStringArray(it->second, "JSONSchema format's exclude_tokens");
+    if (parsed.IsErr()) {
+      return ResultErr<ISTError>(std::move(parsed).UnwrapErr());
+    }
+    exclude_tokens = std::move(parsed).Unwrap();
+  }
   // here introduces a serialization/deserialization overhead; try to avoid it in the future.
   return ResultOk<JSONSchemaFormat>(
       json_schema_it->second.serialize(false),
       style,
       any_order,
       max_whitespace_cnt,
-      std::move(excludes)
+      std::move(excludes),
+      std::move(exclude_tokens)
   );
 }
 
@@ -1382,6 +1398,8 @@ std::optional<ISTError> StructuralTagTokenResolver::ResolveFormat(Format* format
           return ResolveIntOrStringVec(arg.exclude_tokens, &arg.resolved_token_ids_);
         } else if constexpr (std::is_same_v<T, AnyTokensFormat>) {
           return ResolveIntOrStringVec(arg.exclude_tokens, &arg.resolved_exclude_token_ids_);
+        } else if constexpr (std::is_same_v<T, JSONSchemaFormat>) {
+          return ResolveIntOrStringVec(arg.exclude_tokens, &arg.resolved_exclude_token_ids_);
         } else if constexpr (std::is_same_v<T, TokenTriggeredTagsFormat>) {
           auto err = ResolveIntOrStringVec(arg.trigger_tokens, &arg.resolved_trigger_token_ids_);
           if (err) return err;
@@ -1993,6 +2011,10 @@ Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const JSONSchemaFo
       /*excludes=*/format.excludes
   ));
   auto added_root_rule_id = SubGrammarAdder().Apply(&grammar_builder_, sub_grammar);
+  if (!format.resolved_exclude_token_ids_.empty()) {
+    // The exclusion covers everything matched inside the schema's root rule.
+    grammar_builder_.UpdateExcludeTokens(added_root_rule_id, format.resolved_exclude_token_ids_);
+  }
   return ResultOk(added_root_rule_id);
 }
 

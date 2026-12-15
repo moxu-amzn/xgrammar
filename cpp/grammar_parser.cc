@@ -151,8 +151,8 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
   // name[capture="x"] ::= ...,
   // name[capture_hidden_suffix_bytes=3] ::= ..., name[capture_hidden_stop_bytes=3] ::= ...,
   // name[capture_hidden_body_rule_id=1, capture_hidden_marker_rule_id=2] ::= ...,
-  // name[stop_capture="marker"] ::= ..., name[lazy] ::= ..., name[temperature=0.7] ::= ..., or a
-  // comma-separated combination.
+  // name[stop_capture="marker"] ::= ..., name[lazy] ::= ..., name[temperature=0.7] ::= ...,
+  // name[exclude_tokens=(1, 2)] ::= ..., or a comma-separated combination.
   // The bracket group is treated as an attribute block only when it is followed by "::=";
   // otherwise it is left to be lexed as a character class.
   if (*cur_ == '[') {
@@ -186,6 +186,8 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
     bool has_lazy = false;
     bool has_temperature = false;
     double temperature_value = 0;
+    bool has_exclude_tokens = false;
+    std::vector<int32_t> exclude_tokens_value;
     int64_t max_tokens_value = -1;
     int64_t max_chars_value = -1;
     int64_t capture_hidden_suffix_bytes_value = 0;
@@ -261,6 +263,49 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
       }
       return true;
     };
+    // Parse "= (id, id, ...)": a parenthesized, comma-separated list of token ids.
+    auto parse_integer_list_value = [&](std::vector<int32_t>* values) {
+      skip_space();
+      if (Peek(delta) != '=') {
+        return false;
+      }
+      ++delta;
+      skip_space();
+      if (Peek(delta) != '(') {
+        return false;
+      }
+      ++delta;
+      skip_space();
+      if (Peek(delta) == ')') {
+        ++delta;
+        return true;
+      }
+      while (true) {
+        skip_space();
+        int64_t value = 0;
+        int digits = 0;
+        while (Peek(delta) >= '0' && Peek(delta) <= '9' && digits < 10) {
+          value = value * 10 + (Peek(delta) - '0');
+          ++delta;
+          ++digits;
+        }
+        if (digits == 0 || (Peek(delta) >= '0' && Peek(delta) <= '9') ||
+            value > std::numeric_limits<int32_t>::max()) {
+          return false;
+        }
+        values->push_back(static_cast<int32_t>(value));
+        skip_space();
+        if (Peek(delta) == ',') {
+          ++delta;
+          continue;
+        }
+        if (Peek(delta) == ')') {
+          ++delta;
+          return true;
+        }
+        return false;
+      }
+    };
     // Parse a comma-separated attribute list. Each attribute may appear at most once.
     while (matched) {
       skip_space();
@@ -299,6 +344,9 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
       } else if (!has_temperature && match_keyword("temperature")) {
         has_temperature = true;
         matched = parse_float_value(&temperature_value);
+      } else if (!has_exclude_tokens && match_keyword("exclude_tokens")) {
+        has_exclude_tokens = true;
+        matched = parse_integer_list_value(&exclude_tokens_value);
       } else {
         matched = false;
       }
@@ -384,6 +432,7 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
       if (has_temperature) {
         token.temperature = static_cast<float>(temperature_value);
       }
+      token.exclude_tokens = std::move(exclude_tokens_value);
       return token;
     }
   }
@@ -1509,6 +1558,7 @@ EBNFParser::ParsedRule EBNFParser::ParseRule() {
   std::string stop_capture_name = Peek().stop_capture_name;
   bool is_lazy = Peek().is_lazy;
   std::optional<float> temperature = Peek().temperature;
+  std::vector<int32_t> exclude_tokens = Peek().exclude_tokens;
   Consume();
 
   PeekAndConsume(TokenType::Assign, "Expect ::=");
@@ -1527,6 +1577,7 @@ EBNFParser::ParsedRule EBNFParser::ParseRule() {
   result.rule.capture_name = capture_name;
   result.rule.is_lazy = is_lazy;
   result.rule.temperature = temperature;
+  result.rule.exclude_tokens = std::move(exclude_tokens);
   result.suffix_stop_info.hidden_suffix_bytes = capture_hidden_suffix_bytes;
   result.suffix_stop_info.hidden_stop_bytes = capture_hidden_stop_bytes;
   result.suffix_stop_info.body_rule_id = capture_hidden_body_rule_id;
@@ -1578,6 +1629,7 @@ Grammar EBNFParser::Parse(
     builder_.UpdateSuffixStopInfo(rule.name, parsed_rule.suffix_stop_info);
     builder_.UpdateLazy(rule.name, rule.is_lazy);
     builder_.UpdateRuleTemperature(builder_.GetRuleId(rule.name), rule.temperature);
+    builder_.UpdateExcludeTokens(builder_.GetRuleId(rule.name), rule.exclude_tokens);
   }
 
   return builder_.Get(root_rule_name);

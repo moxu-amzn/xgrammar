@@ -82,6 +82,14 @@ class JSONSchemaFormat(BaseModel):
     ``const``/``enum`` alternatives containing an excluded substring are removed. XML styles reject
     exclusions that start or end with whitespace; ``cohere_xml`` and ``minimax_m3_xml`` reject
     non-empty lists."""
+    exclude_tokens: List[Union[int, str]] = []
+    """Token IDs or token strings that may not be generated anywhere in this content (in practice,
+    string values and property names are where a control token's text can appear). Matching is by
+    token, not by text: the same text spelled with other tokens is still accepted (use
+    ``excludes`` for text). Unlike ``excludes``, it applies to strings with ``pattern`` or
+    ``format`` too and keeps ``minLength``/``maxLength``. Use it to keep the control tokens of a
+    chat format, such as the channel and message markers of harmony-format models, out of the
+    generated JSON."""
 
 
 class AnyTextFormat(BaseModel):

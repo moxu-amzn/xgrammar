@@ -78,6 +78,8 @@ class EBNFLexer {
     bool is_lazy = false;
     // The sampling temperature attached to a rule-definition identifier via name[temperature=T].
     std::optional<float> temperature = std::nullopt;
+    // The token ids attached to a rule-definition identifier via name[exclude_tokens=(1, 2)].
+    std::vector<int32_t> exclude_tokens = {};
   };
 
   EBNFLexer();

@@ -68,7 +68,8 @@ bool IsPlainCharacterClassRule(const Grammar& grammar, int32_t rule_id, ByteSet*
   const auto& rule = grammar->GetRule(rule_id);
   if (rule_id == grammar->GetRootRuleId() || rule.lookahead_assertion_id != -1 ||
       rule.max_tokens >= 0 || rule.max_chars >= 0 || !rule.capture_name.empty() || rule.is_lazy ||
-      rule.temperature.has_value() || grammar->GetSuffixStopInfo(rule_id) != nullptr) {
+      rule.temperature.has_value() || !rule.exclude_tokens.empty() ||
+      grammar->GetSuffixStopInfo(rule_id) != nullptr) {
     return false;
   }
   const auto body = UnwrapSingleElement(grammar, grammar->GetGrammarExpr(rule.body_expr_id));
@@ -554,6 +555,16 @@ std::optional<SerializationError> DeserializeJSONValue(
     );
   }
   impl->tokenizer_info = tokenizer_info;
+  // The matcher indexes per-token bitsets with the excluded token ids.
+  for (int32_t rule_id = 0; rule_id < impl->grammar->NumRules(); ++rule_id) {
+    for (int32_t token_id : impl->grammar->GetRule(rule_id).exclude_tokens) {
+      if (token_id >= tokenizer_info.GetVocabSize()) {
+        return ConstructDeserializeError(
+            "The exclude_tokens of a rule are out of the vocabulary range", type_name
+        );
+      }
+    }
+  }
   if (object.find("adaptive_token_mask_cache") == object.end()) {
     return ConstructDeserializeError("Expect a 'adaptive_token_mask_cache' field", type_name);
   }

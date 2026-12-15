@@ -321,6 +321,28 @@ into a pre-allocated tensor. During speculative decoding, the optional `temperat
 passed to `GrammarMatcher.traverse_draft_tree` receives the effective temperature for each tree
 node. In both tensors, `-1` means there is no effective temperature.
 
+### Token Exclusion
+
+The `exclude_tokens` option lists token ids that may not be generated inside an occurrence of
+the rule, including inside the rules it refers to:
+
+```text
+root ::= "answer:" value "\n"
+value[exclude_tokens=(7, 12)] ::= [^\n]*
+```
+
+A listed token is rejected by the token mask and by `accept_token` wherever it would start inside
+the rule, also when the bytes of the token would match. The same text spelled with other tokens
+is still accepted, and a token that starts before the rule is not affected. A rule reached from
+both inside and outside the rule excludes the tokens only on the paths inside it. As with
+`temperature`, an inner rule with its own `exclude_tokens` overrides the outer list. The ids are
+printed sorted and must be in the vocabulary of the tokenizer the grammar is compiled with.
+
+The exclusion applies to tokens only. `accept_string` and `find_jump_forward_string` work on
+text and do not apply it, so a jump-forward string must not be retokenized into a listed token.
+When the token mask is computed, each listed token that the mask would otherwise allow is
+rechecked against the current states, so the cost grows with the length of the list.
+
 ### Generated Suffix and Stop Metadata
 
 The Lark frontend provides high-level `suffix`, `stop`, and `stop_capture` options for terminating

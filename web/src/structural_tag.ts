@@ -25,6 +25,7 @@ export interface JSONSchemaFormat {
     | "gemma"
     | "muse_xml";
   excludes?: string[];
+  exclude_tokens?: (number | string)[];
 }
 
 export interface QwenXMLParameterFormat {

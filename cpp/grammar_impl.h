@@ -98,6 +98,10 @@ class Grammar::Impl {
     bool is_lazy = false;
     /*! \brief The sampling temperature to use while matching this rule. */
     std::optional<float> temperature = std::nullopt;
+    /*! \brief Sorted, distinct token ids that the matcher rejects wherever they would start
+     * inside an occurrence of this rule, including the rules it refers to. The same text spelled
+     * with other tokens is still accepted. Empty means no exclusion. */
+    std::vector<int32_t> exclude_tokens = {};
   };
 
   /*! \brief Sparse per-rule metadata used to materialize suffix and stop captures. */
@@ -456,7 +460,8 @@ XGRAMMAR_MEMBER_ARRAY(
     &Grammar::Impl::Rule::max_chars,
     &Grammar::Impl::Rule::capture_name,
     &Grammar::Impl::Rule::is_lazy,
-    &Grammar::Impl::Rule::temperature
+    &Grammar::Impl::Rule::temperature,
+    &Grammar::Impl::Rule::exclude_tokens
 );
 
 XGRAMMAR_MEMBER_ARRAY(

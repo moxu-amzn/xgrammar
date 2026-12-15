@@ -84,6 +84,7 @@ class SubGrammarAdderImpl : public GrammarMutator {
       }
       builder_->UpdateLazy(new_rule_ids_names[i].first, rule.is_lazy);
       builder_->UpdateRuleTemperature(new_rule_ids_names[i].first, rule.temperature);
+      builder_->UpdateExcludeTokens(new_rule_ids_names[i].first, rule.exclude_tokens);
     }
     return new_rule_ids_names[base_grammar_->GetRootRuleId()].first;
   }
@@ -296,6 +297,7 @@ class StructureNormalizerImpl : public GrammarMutator {
       }
       builder_->UpdateLazy(i, rule.is_lazy);
       builder_->UpdateRuleTemperature(i, rule.temperature);
+      builder_->UpdateExcludeTokens(i, rule.exclude_tokens);
     }
     return builder_->Get(base_grammar_->GetRootRule().name);
   }
@@ -806,9 +808,10 @@ class RuleInlinerImpl : public InPlaceGrammarRewriter {
     // capture-relevant rule would eliminate its completion events, so its capture or hidden span
     // would never be recorded. Inlining a lazy rule would erase its committed-shortest semantics.
     // Inlining a temperature rule would erase the rule its sampling temperature applies to.
+    // Inlining an exclude_tokens rule would move its states out of the excluded region.
     if (rule.max_tokens >= 0 || rule.max_chars >= 0 || !rule.capture_name.empty() ||
         (*grammar_)->GetSuffixStopInfo(rule_id) != nullptr || rule.is_lazy ||
-        rule.temperature.has_value()) {
+        rule.temperature.has_value() || !rule.exclude_tokens.empty()) {
       can_rule_be_inlined_[rule_id] = false;
       return false;
     }
@@ -940,6 +943,7 @@ class DeadCodeEliminatorImpl : public GrammarMutator {
       }
       builder_->UpdateLazy(rule_id_map_[rule_id], rule.is_lazy);
       builder_->UpdateRuleTemperature(rule_id_map_[rule_id], rule.temperature);
+      builder_->UpdateExcludeTokens(rule_id_map_[rule_id], rule.exclude_tokens);
     }
     XGRAMMAR_CHECK(rule_id_map_.count(grammar->GetRootRuleId()) > 0);
     return builder_->Get(rule_id_map_[grammar->GetRootRuleId()]);
@@ -2053,7 +2057,7 @@ class RegularGrammarFSMBuilder {
     }
     if (rule.lookahead_assertion_id >= 0 || rule.max_tokens >= 0 || rule.max_chars >= 0 ||
         !rule.capture_name.empty() || rule.is_lazy || rule.temperature.has_value() ||
-        grammar_->GetSuffixStopInfo(rule_id) != nullptr) {
+        !rule.exclude_tokens.empty() || grammar_->GetSuffixStopInfo(rule_id) != nullptr) {
       return Fail("annotated rule " + rule.name + " is not a plain regular rule");
     }
     int entry = AddState();
@@ -2397,11 +2401,12 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   int32_t grammar_expr_id = builder_->AddRuleRef(rule_id);
   const auto& ref_rule = base_grammar_->GetRule(rule_id);
   const auto& ref_rule_body = base_grammar_->GetGrammarExpr(ref_rule.body_expr_id);
-  // Keep the reference to budgeted, suffix/stop, lazy, and temperature rules: replacing it with
-  // the rule's content would erase the rule that the runtime semantics apply to.
+  // Keep the reference to budgeted, suffix/stop, lazy, temperature, and exclude_tokens rules:
+  // replacing it with the rule's content would erase the rule that the runtime semantics apply
+  // to.
   if (ref_rule.max_tokens < 0 && ref_rule.max_chars < 0 &&
       base_grammar_->GetSuffixStopInfo(rule_id) == nullptr && !ref_rule.is_lazy &&
-      !ref_rule.temperature.has_value() &&
+      !ref_rule.temperature.has_value() && ref_rule.exclude_tokens.empty() &&
       ref_rule_body.type == GrammarBuilder::GrammarExprType::kChoices &&
       ref_rule_body.size() == 1) {
     const auto& ref_choice = base_grammar_->GetGrammarExpr(ref_rule_body[0]);
@@ -2634,6 +2639,7 @@ class LazyBodyFlattenerImpl : public GrammarMutator {
       }
       builder_->UpdateLazy(i, rule.is_lazy);
       builder_->UpdateRuleTemperature(i, rule.temperature);
+      builder_->UpdateExcludeTokens(i, rule.exclude_tokens);
     }
     return builder_->Get(base_grammar_->GetRootRule().name);
   }

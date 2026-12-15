@@ -302,6 +302,18 @@ void GrammarBuilder::UpdateRuleTemperature(int32_t rule_id, std::optional<float>
   grammar_->rules_[rule_id].temperature = temperature;
 }
 
+void GrammarBuilder::UpdateExcludeTokens(int32_t rule_id, std::vector<int32_t> exclude_tokens) {
+  XGRAMMAR_CHECK(rule_id >= 0 && rule_id < static_cast<int32_t>(grammar_->rules_.size()))
+      << "Rule id " << rule_id << " is out of range.";
+  std::sort(exclude_tokens.begin(), exclude_tokens.end());
+  exclude_tokens.erase(
+      std::unique(exclude_tokens.begin(), exclude_tokens.end()), exclude_tokens.end()
+  );
+  XGRAMMAR_CHECK(exclude_tokens.empty() || exclude_tokens.front() >= 0)
+      << "Excluded token id " << exclude_tokens.front() << " must be non-negative";
+  grammar_->rules_[rule_id].exclude_tokens = std::move(exclude_tokens);
+}
+
 void GrammarBuilder::UpdateLookaheadAssertion(
     std::string rule_name, int32_t lookahead_assertion_id
 ) {

@@ -481,6 +481,7 @@ class GrammarMatcher::Impl : public EarleyParser {
         terminate_without_stop_token_(terminate_without_stop_token),
         default_temperature_(default_temperature),
         tmp_accepted_bitset_(tokenizer_info_.GetVocabSize()) {
+    enforce_exclude_tokens_ = has_exclude_tokens_rules_;
     if (override_stop_tokens.has_value()) {
       XGRAMMAR_CHECK(!override_stop_tokens->empty())
           << "The override_stop_tokens should not be empty";
@@ -636,8 +637,33 @@ class GrammarMatcher::Impl : public EarleyParser {
       int32_t* bitmask_data_ptr, int index, bool skip_expired, bool debug_print
   );
 
+  /*! \brief Take the rest of a token that started before the current row through a token-level
+   * edge. The token did not start in the rules entered since, so their exclude_tokens do not
+   * apply. */
+  bool AdvanceAtomicTokenFromMidToken(int32_t token_id, bool debug_print = false) {
+    const bool enforce_exclude_tokens = enforce_exclude_tokens_;
+    enforce_exclude_tokens_ = false;
+    const bool advanced = AdvanceAtomicToken(token_id, debug_print);
+    enforce_exclude_tokens_ = enforce_exclude_tokens;
+    return advanced;
+  }
+
+  /*! \brief Mark the next Advance as the first byte of a token, which is not scanned from the
+   * states that exclude the token. */
+  void ExcludeTokenFromNextScan(int32_t token_id) {
+    if (enforce_exclude_tokens_) {
+      first_byte_token_id_ = token_id;
+    }
+  }
+
   void FillBitmaskForCharBudgetBoundary(
       const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
+  );
+
+  /*! \brief Clear from the bitmask the tokens excluded by some of the latest states that
+   * AcceptToken would reject. */
+  void WithdrawExcludedTokens(
+      int32_t* bitmask_data_ptr, const std::vector<ParserState>& latest_states
   );
 
   bool AdvanceWithCharacterBudget(uint8_t byte, bool debug_print = false);
@@ -759,6 +785,8 @@ class GrammarMatcher::Impl : public EarleyParser {
 
   // Temporary data for FillNextTokenBitmask. They are stored here to avoid repeated allocation.
   DynamicBitset tmp_accepted_bitset_;
+  // The tokens excluded by some of the latest states, for WithdrawExcludedTokens.
+  std::vector<int32_t> tmp_excluded_tokens_to_check_;
   std::vector<int32_t> tmp_rejected_indices_;
   std::vector<int32_t> tmp_rejected_indices_delta_;
 };
@@ -841,15 +869,17 @@ bool GrammarMatcher::Impl::CanAcceptStopTokenAsTerminal(int32_t token_id) {
   }
   const auto& token = decoded_vocab[token_id];
   int num_advanced = 0;
+  ExcludeTokenFromNextScan(token_id);
   while (num_advanced < static_cast<int>(token.size()) &&
          Advance(static_cast<uint8_t>(token[num_advanced]))) {
     ++num_advanced;
   }
+  first_byte_token_id_ = -1;
   if (!atomic_success && !has_char_budget_rules_ && num_advanced < static_cast<int>(token.size())) {
     int32_t mid_token_row = FindMidTokenExcludeEdgeRow(num_advanced, token_id);
     if (mid_token_row > 0) {
       PopLastStates(num_advanced - mid_token_row);
-      const bool advanced = AdvanceAtomicToken(token_id);
+      const bool advanced = AdvanceAtomicTokenFromMidToken(token_id);
       const bool accepted = advanced && is_completed_.back();
       PopLastStates(mid_token_row + static_cast<int>(advanced));
       return accepted;
@@ -1236,10 +1266,11 @@ std::optional<float> GrammarMatcher::Impl::GetTemperature() const {
   std::optional<float> syntax_temperature = std::nullopt;
   bool has_temperature_conflict = false;
   for (const auto& state : GetLatestScanableStates()) {
-    if (state.active_temperature_rule_id == -1) {
+    const int32_t temperature_rule_id = TemperatureRuleOfScope(state.attribute_scope);
+    if (temperature_rule_id == -1) {
       continue;
     }
-    const auto& temperature = grammar_->GetRule(state.active_temperature_rule_id).temperature;
+    const auto& temperature = grammar_->GetRule(temperature_rule_id).temperature;
     XGRAMMAR_DCHECK(temperature.has_value());
     if (syntax_temperature.has_value() && temperature.value() != syntax_temperature.value()) {
       has_temperature_conflict = true;
@@ -1423,6 +1454,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   }
   int pos = 0;
   bool byte_path_success = true;
+  ExcludeTokenFromNextScan(token_id);
   for (auto char_value : token) {
     bool accepted = has_char_budget_rules_
                         ? AdvanceWithCharacterBudget(static_cast<uint8_t>(char_value), debug_print)
@@ -1436,6 +1468,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
     }
     ++pos;
   }
+  first_byte_token_id_ = -1;
   if (track_temporary_input) {
     temporary_input_start_row_ = -1;
     temporary_input_bytes_.clear();
@@ -1463,7 +1496,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
 
   if (mid_token_row > 0) {
     PopLastStates(pos - mid_token_row);
-    bool accepted = AdvanceAtomicToken(token_id, debug_print);
+    bool accepted = AdvanceAtomicTokenFromMidToken(token_id, debug_print);
     XGRAMMAR_DCHECK(accepted);
     token_length_history.push_back(mid_token_row + 1);
     if (ShouldTrackAcceptedBytes()) {
@@ -2231,9 +2264,110 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
   SetTokenBitmask(
       bitmask_data_ptr, tmp_accepted_bitset_, tmp_rejected_indices_, can_reach_end, false
   );
+  if (enforce_exclude_tokens_) {
+    WithdrawExcludedTokens(bitmask_data_ptr, latest_states);
+  }
   if (debug_print) {
     XGRAMMAR_LOG(INFO) << "Filled bitmask: " << PrintBitmask(bitmask_data_ptr, tokenizer_info_);
   }
+}
+
+void GrammarMatcher::Impl::WithdrawExcludedTokens(
+    int32_t* bitmask_data_ptr, const std::vector<ParserState>& latest_states
+) {
+  // The compiled token masks are computed without exclusions, and the mask of a state also covers
+  // the rules predicted at its position. Recheck the tokens the latest states exclude, when the
+  // bitmask allows them, the way AcceptToken matches them.
+  const std::vector<int32_t>* first_excluded_tokens = nullptr;
+  bool has_other_excluded_tokens = false;
+  for (const auto& state : latest_states) {
+    const auto* excluded_tokens = GetExcludedTokens(state);
+    if (excluded_tokens == nullptr || excluded_tokens == first_excluded_tokens) {
+      continue;
+    }
+    if (first_excluded_tokens == nullptr) {
+      first_excluded_tokens = excluded_tokens;
+    } else {
+      has_other_excluded_tokens = true;
+    }
+  }
+  if (first_excluded_tokens == nullptr) {
+    return;
+  }
+  // Usually every state lies in the same rule with exclude_tokens, whose list is sorted already.
+  const std::vector<int32_t>* tokens_to_check = first_excluded_tokens;
+  if (has_other_excluded_tokens) {
+    tmp_excluded_tokens_to_check_.clear();
+    for (const auto& state : latest_states) {
+      if (const auto* excluded_tokens = GetExcludedTokens(state)) {
+        tmp_excluded_tokens_to_check_.insert(
+            tmp_excluded_tokens_to_check_.end(), excluded_tokens->begin(), excluded_tokens->end()
+        );
+      }
+    }
+    std::sort(tmp_excluded_tokens_to_check_.begin(), tmp_excluded_tokens_to_check_.end());
+    tmp_excluded_tokens_to_check_.erase(
+        std::unique(tmp_excluded_tokens_to_check_.begin(), tmp_excluded_tokens_to_check_.end()),
+        tmp_excluded_tokens_to_check_.end()
+    );
+    tokens_to_check = &tmp_excluded_tokens_to_check_;
+  }
+  // When every state excludes the tokens, none can start at any state.
+  const bool excluded_by_every_state =
+      !has_other_excluded_tokens &&
+      std::all_of(latest_states.begin(), latest_states.end(), [&](const ParserState& state) {
+        return GetExcludedTokens(state) == first_excluded_tokens;
+      });
+  DynamicBitset next_token_bitset(
+      tokenizer_info_.GetVocabSize(), reinterpret_cast<uint32_t*>(bitmask_data_ptr)
+  );
+  const auto& decoded_vocab = tokenizer_info_.GetDecodedVocab();
+  const bool saved_record_relaxation = record_char_budget_relaxation_;
+  record_char_budget_relaxation_ = false;
+  const bool completed = IsCompleted();
+  for (int32_t token_id : *tokens_to_check) {
+    // Stop tokens follow their own policy in SetTokenBitmask.
+    if (!next_token_bitset[token_id] || token_id >= static_cast<int32_t>(decoded_vocab.size()) ||
+        std::find(stop_token_ids_.begin(), stop_token_ids_.end(), token_id) !=
+            stop_token_ids_.end()) {
+      continue;
+    }
+    if (excluded_by_every_state) {
+      next_token_bitset.Set(token_id, false);
+      continue;
+    }
+    const std::string& token = decoded_vocab[token_id];
+    int32_t token_char_count = 0;
+    for (uint8_t byte : token) {
+      token_char_count += StartsUTF8Codepoint(byte);
+    }
+    PushStatesToCheck(latest_states, completed);
+    bool accepted = has_char_budget_rules_
+                        ? AdvanceAtomicTokenWithCharacterBudget(token_id, token_char_count)
+                        : AdvanceAtomicToken(token_id);
+    if (accepted) {
+      PopLastStates(2);
+      continue;
+    }
+    int32_t num_advanced = 0;
+    ExcludeTokenFromNextScan(token_id);
+    while (num_advanced < static_cast<int32_t>(token.size()) &&
+           (has_char_budget_rules_
+                ? AdvanceWithCharacterBudget(static_cast<uint8_t>(token[num_advanced]))
+                : Advance(static_cast<uint8_t>(token[num_advanced])))) {
+      ++num_advanced;
+    }
+    first_byte_token_id_ = -1;
+    accepted = !token.empty() && num_advanced == static_cast<int32_t>(token.size());
+    if (!accepted && !has_char_budget_rules_) {
+      accepted = FindMidTokenExcludeEdgeRow(num_advanced, token_id) > 0;
+    }
+    PopLastStates(num_advanced + 1);
+    if (!accepted) {
+      next_token_bitset.Set(token_id, false);
+    }
+  }
+  record_char_budget_relaxation_ = saved_record_relaxation;
 }
 
 std::string GrammarMatcher::Impl::FindJumpForwardString() {

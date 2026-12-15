@@ -96,7 +96,8 @@ TEST(RegularGrammarFSM, RejectsUnsupportedRecursionAndBounds) {
   for (const auto* source :
        {"root ::= \"a\" root \"b\" | \"\"",
         "root ::= \"a\" child | \"\"\nchild ::= \"b\" root | \"c\"",
-        "root ::= Token(1)"}) {
+        "root ::= Token(1)",
+        "root ::= \"a\" value\nvalue[exclude_tokens=(1)] ::= \"b\""}) {
     EXPECT_TRUE(GrammarFSMBuilder::FromRegularGrammar(Grammar::FromEBNF(source)).IsErr()) << source;
   }
   auto grammar = Grammar::FromRegex("(ab){100}");

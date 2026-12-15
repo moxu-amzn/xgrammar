@@ -53,7 +53,7 @@ struct ParserState {
       const int32_t& sub_element_id = 0,
       const int32_t& repeat_count = 0,
       const int32_t& partial_codepoint = 0,
-      const int32_t& active_temperature_rule_id = -1,
+      const int32_t& attribute_scope = -1,
       const int32_t& char_budget_deadline = -1
   )
       : rule_id(rule_id),
@@ -64,7 +64,7 @@ struct ParserState {
         sub_element_id(sub_element_id),
         repeat_count(repeat_count),
         partial_codepoint(partial_codepoint),
-        active_temperature_rule_id(active_temperature_rule_id),
+        attribute_scope(attribute_scope),
         char_budget_deadline(char_budget_deadline) {}
 
   /*!
@@ -102,8 +102,13 @@ struct ParserState {
   /*! \brief Partial codepoint accumulated during UTF-8 decoding for positive character classes. */
   int32_t partial_codepoint = 0;
 
-  /*! \brief The innermost active rule that specifies a sampling temperature. */
-  int32_t active_temperature_rule_id = -1;
+  /*!
+   * \brief The innermost active rule that specifies a sampling temperature and the innermost
+   * active rule that specifies exclude_tokens, encoded by EarleyParser::ResolveAttributeScope.
+   * When no rule of the grammar has exclude_tokens, it is the id of the rule with the
+   * temperature; -1 means no rule.
+   */
+  int32_t attribute_scope = -1;
 
   /*! \brief The number of Unicode codepoints this derivation may consume before its active
    * character budget expires; -1 means unlimited. Stored as an absolute input position. */
@@ -124,8 +129,8 @@ struct ParserState {
     if (partial_codepoint != other.partial_codepoint) {
       return partial_codepoint < other.partial_codepoint;
     }
-    if (active_temperature_rule_id != other.active_temperature_rule_id) {
-      return active_temperature_rule_id < other.active_temperature_rule_id;
+    if (attribute_scope != other.attribute_scope) {
+      return attribute_scope < other.attribute_scope;
     }
     return char_budget_deadline < other.char_budget_deadline;
   }
@@ -150,8 +155,8 @@ struct ParserState {
     if (budget_deadline != -1) {
       result += ", budget_deadline=" + std::to_string(budget_deadline);
     }
-    if (active_temperature_rule_id != -1) {
-      result += ", active_temperature_rule_id=" + std::to_string(active_temperature_rule_id);
+    if (attribute_scope != -1) {
+      result += ", attribute_scope=" + std::to_string(attribute_scope);
     }
     if (char_budget_deadline != -1) {
       result += ", char_budget_deadline=" + std::to_string(char_budget_deadline);
@@ -171,7 +176,7 @@ XGRAMMAR_MEMBER_ARRAY(
     &ParserState::sub_element_id,
     &ParserState::repeat_count,
     &ParserState::partial_codepoint,
-    &ParserState::active_temperature_rule_id,
+    &ParserState::attribute_scope,
     &ParserState::char_budget_deadline
 );
 
@@ -211,7 +216,7 @@ class StateEqualForParsing {
            lhs.sub_element_id == rhs.sub_element_id && lhs.repeat_count == rhs.repeat_count &&
            lhs.partial_codepoint == rhs.partial_codepoint &&
            lhs.budget_deadline == rhs.budget_deadline &&
-           lhs.active_temperature_rule_id == rhs.active_temperature_rule_id &&
+           lhs.attribute_scope == rhs.attribute_scope &&
            lhs.char_budget_deadline == rhs.char_budget_deadline;
   }
 };
@@ -232,7 +237,7 @@ class StateHashForParsing {
         state.repeat_count,
         state.partial_codepoint,
         state.budget_deadline,
-        state.active_temperature_rule_id,
+        state.attribute_scope,
         state.char_budget_deadline
     );
   }
@@ -404,6 +409,46 @@ class EarleyParser {
    * the matcher for accepts that follow an enforcing mask computation. */
   bool skip_expired_states_ = false;
 
+  /*!
+   * \brief Whether a token is not scanned from the states that exclude it (Rule::exclude_tokens).
+   * Enabled by the matcher only: the token masks of the compiler are computed without exclusions
+   * and shared by every grammar whose rules have the same FSM.
+   */
+  bool enforce_exclude_tokens_ = false;
+
+  /*!
+   * \brief When non-negative, the next Advance is the first byte of this token, and does not scan
+   * from the states that exclude it. Advance resets it.
+   */
+  int32_t first_byte_token_id_ = -1;
+
+  /*! \brief The rule that specifies the temperature in an attribute scope, or -1. */
+  int32_t TemperatureRuleOfScope(int32_t attribute_scope) const {
+    return has_exclude_tokens_rules_ ? (attribute_scope + 1) / attribute_scope_radix_ - 1
+                                     : attribute_scope;
+  }
+
+  /*! \brief 1 + the index in exclude_tokens_rule_ids_ of the rule that specifies exclude_tokens in
+   * an attribute scope, or 0 when none does. */
+  int32_t ExcludeTokensIndexOfScope(int32_t attribute_scope) const {
+    return has_exclude_tokens_rules_ ? (attribute_scope + 1) % attribute_scope_radix_ : 0;
+  }
+
+  /*! \brief The sorted token ids excluded at the state, or nullptr when none are. */
+  const std::vector<int32_t>* GetExcludedTokens(const ParserState& state) const {
+    const int32_t index = ExcludeTokensIndexOfScope(state.attribute_scope);
+    if (index == 0) {
+      return nullptr;
+    }
+    return &grammar_->GetRule(exclude_tokens_rule_ids_[index - 1]).exclude_tokens;
+  }
+
+  /*! \brief Whether a token may not start at the state. */
+  bool StateExcludesToken(const ParserState& state, int32_t token_id) const {
+    const auto* excluded = GetExcludedTokens(state);
+    return excluded != nullptr && std::binary_search(excluded->begin(), excluded->end(), token_id);
+  }
+
   /*! \brief Whether any rule of the grammar has a token budget. */
   bool has_budget_rules_ = false;
 
@@ -412,6 +457,15 @@ class EarleyParser {
 
   /*! \brief Whether any rule of the grammar has a character budget. */
   bool has_char_budget_rules_ = false;
+
+  /*! \brief Whether any rule of the grammar has exclude_tokens. */
+  bool has_exclude_tokens_rules_ = false;
+
+  /*! \brief The rules that specify exclude_tokens, by increasing id. */
+  std::vector<int32_t> exclude_tokens_rule_ids_;
+
+  /*! \brief The number of rules that specify exclude_tokens, plus one. */
+  int32_t attribute_scope_radix_ = 1;
 
   /*! \brief Whether a character-budgeted occurrence was entered since the initial parser row. */
   std::vector<bool> char_budget_entry_history_;
@@ -563,8 +617,18 @@ class EarleyParser {
   /*! \brief The initial state expanded from the root rule of the grammar. */
   ParserState RootInitialState() const;
 
-  /*! \brief Resolve the active temperature rule when entering a rule. */
-  int32_t ResolveActiveTemperatureRule(int32_t rule_id, int32_t inherited_rule_id) const;
+  /*!
+   * \brief Resolve the attribute scope when entering a rule: the rule replaces the inherited rule
+   * of each attribute it specifies. Without rules with exclude_tokens, the scope is the id of the
+   * innermost rule with a temperature, so grammars without them track exactly that.
+   */
+  int32_t ResolveAttributeScope(int32_t rule_id, int32_t inherited_scope) const;
+
+  /*! \brief ExcludeTokensIndexOfScope of the scope resolved when entering a rule. */
+  int32_t ResolveExcludeTokensIndex(int32_t rule_id, int32_t inherited_scope) const;
+
+  /*! \brief Whether entering the rule starts an exclude_tokens scope. */
+  bool ChangesExcludeTokensScope(int32_t rule_id) const;
 
   /*!
    * \brief Expand the rule, used for RuleRef and kTagDispatch.

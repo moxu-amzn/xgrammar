@@ -77,6 +77,7 @@ class GrammarFunctor {
         }
         builder_->UpdateLazy(i, rule.is_lazy);
         builder_->UpdateRuleTemperature(i, rule.temperature);
+        builder_->UpdateExcludeTokens(i, rule.exclude_tokens);
       }
       return builder_->Get(base_grammar_->GetRootRule().name);
     } else {
